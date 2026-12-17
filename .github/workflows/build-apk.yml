@@ -19,11 +19,9 @@ jobs:
         working-directory: zynbo
 
     steps:
-      # ─────────────────── Checkout ───────────────────
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      # ─────────────────── Toolchain ───────────────────
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -37,49 +35,60 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Flutter doctor
-        run: flutter doctor -v
+      # ───────── Check secrets FIRST so the error is clear ─────────
+      - name: Check required secrets
+        env:
+          FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$FIREBASE_OPTIONS_DART" ]; then
+            echo "::error::Missing secret FIREBASE_OPTIONS_DART (see docs/CI_SETUP.md)"
+            exit 1
+          fi
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "::error::Missing secret GOOGLE_SERVICES_JSON (see docs/CI_SETUP.md)"
+            exit 1
+          fi
+          echo "Both secrets found."
 
-      # ─────────────────── Platform folders (idempotent) ───────────────────
-      # Our repo only ships lib/ + pubspec.yaml + rules. Generate the android/
-      # folder on the fly if it isn't committed yet. Existing files are
-      # never overwritten by `flutter create`.
+      # ───────── Generate android/ folder ─────────
       - name: Bootstrap platform folders
         run: |
           flutter create . \
             --org com.zynbo \
             --project-name zynbo \
-            --platforms android \
-            --no-overwrite
+            --platforms android
+          ls android android/app
 
-      # ─────────────────── Inject Android permissions ───────────────────
+      # ───────── Android permissions (fixed: no duplicate xmlns) ─────────
       - name: Inject AndroidManifest permissions
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          # Insert permissions just after the <manifest> opening tag, if not already present.
-          for PERM in \
-            "android.permission.INTERNET" \
-            "android.permission.RECORD_AUDIO" \
-            "android.permission.READ_MEDIA_IMAGES" \
-            "android.permission.READ_MEDIA_AUDIO" \
-            "android.permission.CAMERA"; do
-            if ! grep -q "$PERM" "$MANIFEST"; then
-              sed -i "0,/<manifest /{s|<manifest |<manifest xmlns:tools=\"http://schemas.android.com/tools\" |}" "$MANIFEST" || true
-              sed -i "/<manifest[^>]*>/a\\    <uses-permission android:name=\"$PERM\"/>" "$MANIFEST"
-            fi
-          done
-          echo "── Manifest after injection ──"
-          cat "$MANIFEST"
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_MEDIA_AUDIO",
+              "android.permission.CAMERA",
+          ]
+          m = re.search(r"<manifest[^>]*>", s)
+          add = "".join(
+              '\n    <uses-permission android:name="%s"/>' % x
+              for x in perms if x not in s
+          )
+          s = s[:m.end()] + add + s[m.end():]
+          open(p, "w", encoding="utf-8").write(s)
+          print(s)
+          PY
 
-      # ─────────────────── Firebase config (from secrets) ───────────────────
+      # ───────── Firebase config from secrets ─────────
       - name: Restore firebase_options.dart
         env:
           FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
         run: |
-          if [ -z "$FIREBASE_OPTIONS_DART" ]; then
-            echo "::error::Missing secret FIREBASE_OPTIONS_DART. See docs/CI_SETUP.md"
-            exit 1
-          fi
           printf '%s' "$FIREBASE_OPTIONS_DART" > lib/firebase_options.dart
           echo "Wrote lib/firebase_options.dart ($(wc -c < lib/firebase_options.dart) bytes)"
 
@@ -87,53 +96,60 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
-            echo "::error::Missing secret GOOGLE_SERVICES_JSON. See docs/CI_SETUP.md"
-            exit 1
-          fi
           mkdir -p android/app
           printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
           echo "Wrote android/app/google-services.json ($(wc -c < android/app/google-services.json) bytes)"
 
-      # ─────────────────── Gradle wiring (idempotent) ───────────────────
-      # Apply google-services plugin + bump minSdk if `flutter create` didn't.
-      - name: Ensure google-services Gradle plugin
+      # ───────── Gradle wiring (fixed for the Flutter 3.24 template) ─────────
+      - name: Wire google-services plugin + minSdk 23
         run: |
-          PROJECT_GRADLE="android/build.gradle"
-          APP_GRADLE="android/app/build.gradle"
+          python3 - <<'PY'
+          import re
 
-          if [ -f "$PROJECT_GRADLE" ] && ! grep -q "com.google.gms:google-services" "$PROJECT_GRADLE"; then
-            # Add the classpath inside the buildscript dependencies block.
-            sed -i "/buildscript {/,/^}/s|dependencies {|dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'|" "$PROJECT_GRADLE"
-          fi
+          # 1) declare the plugin in settings.gradle (new-style plugins block)
+          p = "android/settings.gradle"
+          s = open(p, encoding="utf-8").read()
+          if "com.google.gms.google-services" not in s:
+              s, n = re.subn(
+                  r"(plugins\s*\{)",
+                  r'\1\n    id "com.google.gms.google-services" version "4.4.2" apply false',
+                  s, count=1)
+              assert n == 1, "could not find plugins block in settings.gradle"
+          open(p, "w", encoding="utf-8").write(s)
 
-          if [ -f "$APP_GRADLE" ] && ! grep -q "com.google.gms.google-services" "$APP_GRADLE"; then
-            echo "" >> "$APP_GRADLE"
-            echo "apply plugin: 'com.google.gms.google-services'" >> "$APP_GRADLE"
-          fi
+          # 2) apply it in app/build.gradle and raise minSdk to 23
+          p = "android/app/build.gradle"
+          s = open(p, encoding="utf-8").read()
+          if "com.google.gms.google-services" not in s:
+              s, n = re.subn(
+                  r"(plugins\s*\{)",
+                  r'\1\n    id "com.google.gms.google-services"',
+                  s, count=1)
+              assert n == 1, "could not find plugins block in app/build.gradle"
+          s = s.replace("flutter.minSdkVersion", "23")
+          s = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 23", s)
+          s = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 23", s)
+          open(p, "w", encoding="utf-8").write(s)
 
-          # Bump minSdkVersion to 23 (firebase_auth requires >=21, google_sign_in works best on 23+)
-          sed -i "s/minSdkVersion [0-9]\+/minSdkVersion 23/" "$APP_GRADLE" || true
-          sed -i "s/minSdk = [0-9]\+/minSdk = 23/" "$APP_GRADLE" || true
-          sed -i "s/minSdk [0-9]\+/minSdk 23/" "$APP_GRADLE" || true
+          print("---- settings.gradle ----")
+          print(open("android/settings.gradle", encoding="utf-8").read())
+          print("---- app/build.gradle ----")
+          print(s)
+          PY
 
-          echo "── android/app/build.gradle (tail) ──"
-          tail -n 30 "$APP_GRADLE"
-
-      # ─────────────────── Build ───────────────────
+      # ───────── Build ─────────
       - name: Install dependencies
         run: flutter pub get
 
       - name: Generate app icons (Zynbo brand)
-        run: dart run flutter_launcher_icons -f flutter_launcher_icons.yaml || true
+        run: |
+          sed -i 's/ios: true/ios: false/' pubspec.yaml
+          dart run flutter_launcher_icons || true
 
       - name: Flutter analyze (non-blocking)
         run: flutter analyze || true
 
       - name: Build APK (release, debug-signed)
-        # `--release` produces an optimized binary; without a signing config it's
-        # signed with the auto-generated debug keystore, which is fine for personal
-        # / tester installs but NOT for Play Store. See docs/CI_SETUP.md for prod.
         run: flutter build apk --release --no-tree-shake-icons
 
       - name: Rename APK with run info
@@ -142,9 +158,7 @@ jobs:
           DEST="build/app/outputs/flutter-apk/zynbo-${{ github.run_number }}-${{ github.sha }}.apk"
           mv "$SRC" "$DEST"
           ls -lh "$DEST"
-          echo "APK_PATH=$DEST" >> $GITHUB_ENV
 
-      # ─────────────────── Publish artifact ───────────────────
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -152,15 +166,4 @@ jobs:
           path: zynbo/build/app/outputs/flutter-apk/zynbo-*.apk
           retention-days: 30
           if-no-files-found: error
-
-      - name: Summary
-        run: |
-          echo "## ✅ Zynbo APK built" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Run:** #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Commit:** \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "📥 Download from the **Artifacts** section above (\`zynbo-apk-${{ github.run_number }}\`)." >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Transfer the \`.apk\` to your Android phone (Drive, email, USB)," >> $GITHUB_STEP_SUMMARY
-          echo "tap to install, and allow \"Install unknown apps\" if prompted." >> $GITHUB_STEP_SUMMARY
+        
