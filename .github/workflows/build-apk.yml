@@ -31,7 +31,6 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.5'
           channel: 'stable'
           cache: true
 
@@ -104,37 +103,58 @@ jobs:
       - name: Wire google-services plugin + minSdk 23
         run: |
           python3 - <<'PY'
-          import re
+          import re, os
 
-          # 1) declare the plugin in settings.gradle (new-style plugins block)
-          p = "android/settings.gradle"
-          s = open(p, encoding="utf-8").read()
-          if "com.google.gms.google-services" not in s:
-              s, n = re.subn(
-                  r"(plugins\s*\{)",
-                  r'\1\n    id "com.google.gms.google-services" version "4.4.2" apply false',
-                  s, count=1)
-              assert n == 1, "could not find plugins block in settings.gradle"
-          open(p, "w", encoding="utf-8").write(s)
+          def read(p):
+              return open(p, encoding="utf-8").read()
 
-          # 2) apply it in app/build.gradle and raise minSdk to 23
-          p = "android/app/build.gradle"
-          s = open(p, encoding="utf-8").read()
-          if "com.google.gms.google-services" not in s:
-              s, n = re.subn(
-                  r"(plugins\s*\{)",
-                  r'\1\n    id "com.google.gms.google-services"',
-                  s, count=1)
-              assert n == 1, "could not find plugins block in app/build.gradle"
+          def write(p, s):
+              open(p, "w", encoding="utf-8").write(s)
+
+          def pick(*candidates):
+              for c in candidates:
+                  if os.path.exists(c):
+                      return c
+              raise SystemExit("none of these files exist: %s" % (candidates,))
+
+          settings = pick("android/settings.gradle.kts", "android/settings.gradle")
+          app = pick("android/app/build.gradle.kts", "android/app/build.gradle")
+
+          def insert_in_plugins(path, groovy_line, kts_line, at_end=False):
+              s = read(path)
+              if "com.google.gms.google-services" in s:
+                  return
+              line = kts_line if path.endswith(".kts") else groovy_line
+              if at_end:
+                  # add as the LAST entry of the plugins block (after android/kotlin/flutter)
+                  s, n = re.subn(r"(\bplugins\s*\{.*?)(\n\})", lambda m: m.group(1) + "\n    " + line + m.group(2), s, count=1, flags=re.S)
+              else:
+                  s, n = re.subn(r"(\bplugins\s*\{)", r"\1\n    " + line, s, count=1)
+              assert n == 1, "could not find plugins block in " + path
+              write(path, s)
+
+          insert_in_plugins(
+              settings,
+              'id "com.google.gms.google-services" version "4.4.2" apply false',
+              'id("com.google.gms.google-services") version "4.4.2" apply false',
+          )
+          insert_in_plugins(
+              app,
+              'id "com.google.gms.google-services"',
+              'id("com.google.gms.google-services")',
+              at_end=True,
+          )
+
+          s = read(app)
           s = s.replace("flutter.minSdkVersion", "23")
           s = re.sub(r"minSdkVersion\s+\d+", "minSdkVersion 23", s)
           s = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 23", s)
-          open(p, "w", encoding="utf-8").write(s)
+          write(app, s)
 
-          print("---- settings.gradle ----")
-          print(open("android/settings.gradle", encoding="utf-8").read())
-          print("---- app/build.gradle ----")
-          print(s)
+          print("---- %s ----" % settings)
+          print(read(settings))
+          print("---- %s ----" % app)
+          print(read(app))
           PY
 
       # ───────── Build ─────────
@@ -166,4 +186,4 @@ jobs:
           path: zynbo/build/app/outputs/flutter-apk/zynbo-*.apk
           retention-days: 30
           if-no-files-found: error
-        
+          
