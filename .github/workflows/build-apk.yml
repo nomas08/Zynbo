@@ -37,18 +37,13 @@ jobs:
       # ───────── Check secrets FIRST so the error is clear ─────────
       - name: Check required secrets
         env:
-          FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -z "$FIREBASE_OPTIONS_DART" ]; then
-            echo "::error::Missing secret FIREBASE_OPTIONS_DART (see docs/CI_SETUP.md)"
-            exit 1
-          fi
           if [ -z "$GOOGLE_SERVICES_JSON" ]; then
-            echo "::error::Missing secret GOOGLE_SERVICES_JSON (see docs/CI_SETUP.md)"
+            echo "::error::Missing secret GOOGLE_SERVICES_JSON"
             exit 1
           fi
-          echo "Both secrets found."
+          echo "Secret found."
 
       # ───────── Generate android/ folder ─────────
       - name: Bootstrap platform folders
@@ -83,29 +78,8 @@ jobs:
           print(s)
           PY
 
-      # ───────── Firebase config from secrets ─────────
-      # Each secret may be pasted as plain text OR as one-line base64
-      # (base64 survives phone copy/paste without breaking quotes/newlines).
-      - name: Restore firebase_options.dart
-        env:
-          FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
-        run: |
-          python3 - <<'PY'
-          import os, base64, sys
-          raw = os.environ["FIREBASE_OPTIONS_DART"].strip()
-          if "FirebaseOptions" not in raw:
-              try:
-                  raw = base64.b64decode("".join(raw.split())).decode("utf-8")
-              except Exception:
-                  pass
-          raw = raw.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
-          if "FirebaseOptions" not in raw or "appId" not in raw:
-              print("::error::FIREBASE_OPTIONS_DART secret is not valid (no FirebaseOptions/appId found). Re-paste it.")
-              sys.exit(1)
-          open("lib/firebase_options.dart", "w", encoding="utf-8").write(raw + "\n")
-          print("Wrote lib/firebase_options.dart (%d bytes)" % len(raw))
-          PY
-
+      # ───────── Firebase config (only ONE secret needed: GOOGLE_SERVICES_JSON) ─────────
+      # The secret may be plain JSON or one-line base64 (base64 survives phone copy/paste).
       - name: Restore google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
@@ -114,20 +88,69 @@ jobs:
           python3 - <<'PY'
           import os, base64, json, sys
           raw = os.environ["GOOGLE_SERVICES_JSON"].strip()
+          print("secret length: %d, first chars: %r" % (len(raw), raw[:4]))
           if not raw.startswith("{") and not raw.startswith("\u201c"):
               try:
                   raw = base64.b64decode("".join(raw.split())).decode("utf-8")
-              except Exception:
-                  pass
+              except Exception as e:
+                  print("base64 decode failed: %s" % type(e).__name__)
           raw = raw.replace("\u201c", '"').replace("\u201d", '"')
           try:
               data = json.loads(raw)
               assert "project_info" in data and "client" in data
           except Exception as e:
-              print("::error::GOOGLE_SERVICES_JSON secret is not valid JSON (%s). Re-paste it." % type(e).__name__)
+              print("::error::GOOGLE_SERVICES_JSON secret is not valid (%s). It should start with: ewog  and be about 2124 characters long. Re-paste the base64 line." % type(e).__name__)
               sys.exit(1)
           open("android/app/google-services.json", "w", encoding="utf-8").write(json.dumps(data, indent=2))
-          print("Wrote android/app/google-services.json, project=%s, apps=%d" % (data["project_info"]["project_id"], len(data["client"])))
+          print("Wrote google-services.json, project=%s, apps=%d" % (data["project_info"]["project_id"], len(data["client"])))
+          PY
+
+      - name: Generate lib/firebase_options.dart from google-services.json
+        run: |
+          python3 - <<'PY'
+          import json
+          data = json.load(open("android/app/google-services.json", encoding="utf-8"))
+          pkg = "com.zynbo.zynbo"
+          clients = data["client"]
+          client = next((c for c in clients
+                         if c["client_info"]["android_client_info"]["package_name"] == pkg), None)
+          if client is None:
+              names = [c["client_info"]["android_client_info"]["package_name"] for c in clients]
+              raise SystemExit("::error::No app with package %s in google-services.json (found: %s)" % (pkg, names))
+          info = data["project_info"]
+          dart = """// Generated in CI from google-services.json (Android only).
+          import 'package:firebase_core/firebase_core.dart' show FirebaseOptions;
+          import 'package:flutter/foundation.dart'
+              show defaultTargetPlatform, kIsWeb, TargetPlatform;
+
+          class DefaultFirebaseOptions {
+            static FirebaseOptions get currentPlatform {
+              if (kIsWeb) {
+                throw UnsupportedError('Web is not configured.');
+              }
+              switch (defaultTargetPlatform) {
+                case TargetPlatform.android:
+                  return android;
+                default:
+                  throw UnsupportedError('Only Android is configured.');
+              }
+            }
+
+            static const FirebaseOptions android = FirebaseOptions(
+              apiKey: '%s',
+              appId: '%s',
+              messagingSenderId: '%s',
+              projectId: '%s',
+              storageBucket: '%s',
+            );
+          }
+          """ % (client["api_key"][0]["current_key"],
+                 client["client_info"]["mobilesdk_app_id"],
+                 info["project_number"], info["project_id"], info["storage_bucket"])
+          # strip the YAML indentation (10 spaces) from the template
+          dart = "\n".join(l[10:] if l.startswith("          ") else l for l in dart.split("\n"))
+          open("lib/firebase_options.dart", "w", encoding="utf-8").write(dart)
+          print(dart)
           PY
 
       # ───────── Gradle wiring (fixed for the Flutter 3.24 template) ─────────
