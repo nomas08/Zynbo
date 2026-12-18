@@ -84,20 +84,51 @@ jobs:
           PY
 
       # ───────── Firebase config from secrets ─────────
+      # Each secret may be pasted as plain text OR as one-line base64
+      # (base64 survives phone copy/paste without breaking quotes/newlines).
       - name: Restore firebase_options.dart
         env:
           FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
         run: |
-          printf '%s' "$FIREBASE_OPTIONS_DART" > lib/firebase_options.dart
-          echo "Wrote lib/firebase_options.dart ($(wc -c < lib/firebase_options.dart) bytes)"
+          python3 - <<'PY'
+          import os, base64, sys
+          raw = os.environ["FIREBASE_OPTIONS_DART"].strip()
+          if "FirebaseOptions" not in raw:
+              try:
+                  raw = base64.b64decode("".join(raw.split())).decode("utf-8")
+              except Exception:
+                  pass
+          raw = raw.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
+          if "FirebaseOptions" not in raw or "appId" not in raw:
+              print("::error::FIREBASE_OPTIONS_DART secret is not valid (no FirebaseOptions/appId found). Re-paste it.")
+              sys.exit(1)
+          open("lib/firebase_options.dart", "w", encoding="utf-8").write(raw + "\n")
+          print("Wrote lib/firebase_options.dart (%d bytes)" % len(raw))
+          PY
 
       - name: Restore google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           mkdir -p android/app
-          printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
-          echo "Wrote android/app/google-services.json ($(wc -c < android/app/google-services.json) bytes)"
+          python3 - <<'PY'
+          import os, base64, json, sys
+          raw = os.environ["GOOGLE_SERVICES_JSON"].strip()
+          if not raw.startswith("{") and not raw.startswith("\u201c"):
+              try:
+                  raw = base64.b64decode("".join(raw.split())).decode("utf-8")
+              except Exception:
+                  pass
+          raw = raw.replace("\u201c", '"').replace("\u201d", '"')
+          try:
+              data = json.loads(raw)
+              assert "project_info" in data and "client" in data
+          except Exception as e:
+              print("::error::GOOGLE_SERVICES_JSON secret is not valid JSON (%s). Re-paste it." % type(e).__name__)
+              sys.exit(1)
+          open("android/app/google-services.json", "w", encoding="utf-8").write(json.dumps(data, indent=2))
+          print("Wrote android/app/google-services.json, project=%s, apps=%d" % (data["project_info"]["project_id"], len(data["client"])))
+          PY
 
       # ───────── Gradle wiring (fixed for the Flutter 3.24 template) ─────────
       - name: Wire google-services plugin + minSdk 23
